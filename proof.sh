@@ -29,7 +29,8 @@ short)
   one short-tiered-disabled "$SHORT" '{"mode":"tiered","disabledInfra":["prometheus-operator"]}' 0 0 "-stopAfter 30s"
   one short-tiered-one-shot "$SHORT" '{"mode":"tiered","enabledInfra":["prometheus-operator"]}' 0 1 "-exitAfterSync"
   one with-crds-tiered "${SHORT%]},{\"Resource\":\"customresourcedefinitions.v1.apiextensions.k8s.io\",$E}]" '{"mode":"tiered"}' 1 1 "-stopAfter 30s";;
-default-none) one default-none "" "" 1 1 "-stopAfter 180s";;
+default-none) one default-none "" '{"mode":"whitelist-blacklist"}' 1 1 "-stopAfter 300s";;
+default-no-cr) one default-no-cr "" "" 1 1 "-stopAfter 300s";;
 default-tiered) one default-tiered "" '{"mode":"tiered"}' 0 1 "-stopAfter 180s";;
 esac
 exit $bad

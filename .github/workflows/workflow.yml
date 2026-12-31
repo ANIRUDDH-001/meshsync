@@ -6,7 +6,7 @@ permissions:
   contents: read
 env:
   MASTER: 572ec68b939481f24d727408b7b1d5e8e8b33db3
-  FIX: eb9fcbfe634dbd585db4d0afaf56416ad4b3ad9f
+  FIX: dd7f00e85bc9bcaad240dd5e5f6180654b24e572
 jobs:
   tests:
     runs-on: ubuntu-24.04
@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [short, default-none, default-tiered]
+        case: [short, default-none, default-no-cr, default-tiered]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -44,3 +44,6 @@ jobs:
       - run: CASE=${{ matrix.case }} bash proof.sh
       - if: always()
         run: for f in out/*/log; do echo "== $f"; grep -iE "level=(error|warn)|panic|tier|error" $f | cut -c1-300 | tail -8; done || true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "${{ matrix.case }}", path: out}

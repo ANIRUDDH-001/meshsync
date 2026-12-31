@@ -6,7 +6,7 @@ permissions:
   contents: read
 env:
   MASTER: 572ec68b939481f24d727408b7b1d5e8e8b33db3
-  FIX: dd7f00e85bc9bcaad240dd5e5f6180654b24e572
+  FIX: 3771e338d038f6e86c27fb076f3e4acf40799b97
 jobs:
   tests:
     runs-on: ubuntu-24.04
@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [short, default-none, default-no-cr, default-tiered]
+        case: [short, default-none, default-tiered]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

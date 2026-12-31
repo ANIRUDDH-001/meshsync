@@ -1,0 +1,46 @@
+name: Tiered discovery without a CRD entry
+on:
+  push:
+    branches: ["exp-849-**"]
+permissions:
+  contents: read
+env:
+  MASTER: 572ec68b939481f24d727408b7b1d5e8e8b33db3
+  FIX: eb9fcbfe634dbd585db4d0afaf56416ad4b3ad9f
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with: {repository: ANIRUDDH-001/meshsync, ref: "${{ env.FIX }}"}
+      - uses: actions/setup-go@v6
+        with: {go-version-file: go.mod}
+      - run: go test --short ./... -race
+      - run: go test -race -count=20 -run 'TestTier3_(Detects|Reads|Keeps|Reading)' ./meshsync
+      - uses: golangci/golangci-lint-action@v9
+        with: {version: v2.15.0, args: --timeout=5m}
+  cluster:
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [short, default-none, default-tiered]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with: {repository: meshery/meshsync, ref: "${{ env.MASTER }}", path: master}
+      - uses: actions/checkout@v6
+        with: {repository: ANIRUDDH-001/meshsync, ref: "${{ env.FIX }}", path: fix}
+      - uses: actions/setup-go@v6
+        with: {go-version-file: fix/go.mod, cache-dependency-path: fix/go.sum}
+      - run: for b in master fix; do (cd $b && go build -o ../meshsync-$b .); done
+      - run: |
+          kind create cluster
+          kubectl version
+          kubectl apply -f crds/meshsync-crd.yaml && kubectl create ns meshery
+          kubectl wait --for=condition=Established crd/meshsyncs.meshery.io
+      - run: CASE=${{ matrix.case }} bash proof.sh
+      - if: always()
+        run: for f in out/*/log; do echo "== $f"; grep -iE "level=(error|warn)|panic|tier|error" $f | cut -c1-300 | tail -8; done || true

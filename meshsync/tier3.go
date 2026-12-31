@@ -144,7 +144,8 @@ func (h *Handler) infraSignatures() []infra.InfraSignature {
 // the infrastructure, and what was detected before must stay as it is.
 func (h *Handler) infraDetectionStores(runCh <-chan struct{}, discoveryCfg *config.DiscoveryConfig, stores map[string]cache.Store) (map[string]cache.Store, bool) {
 	if discoveryCfg.Mode != config.DiscoveryModeTiered ||
-		stores[infra.CRDDefinitionsStoreKey] != nil || stores[infra.LegacyCRDDefinitionsStoreKey] != nil {
+		stores[infra.CRDDefinitionsStoreKey] != nil || stores[infra.LegacyCRDDefinitionsStoreKey] != nil ||
+		h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
 		return stores, true
 	}
 
@@ -166,9 +167,6 @@ func (h *Handler) infraDetectionStores(runCh <-chan struct{}, discoveryCfg *conf
 }
 
 func (h *Handler) listCRDs(ctx context.Context) (cache.Store, error) {
-	if h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
-		return nil, ErrNilClient()
-	}
 	crds := cache.NewStore(cache.MetaNamespaceKeyFunc)
 	options := metav1.ListOptions{Limit: crdPageSize}
 	for {

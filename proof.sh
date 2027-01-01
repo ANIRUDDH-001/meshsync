@@ -1,6 +1,7 @@
 #!/bin/bash
 # Three builds of MeshSync watch one kind cluster side by side; a ServiceMonitor CRD plus one object is installed at a chosen moment.
 set -u
+KC="$HOME/.kube/config"   # each build gets its own home: they all write ~/.meshery
 E='"Events":["ADDED","MODIFIED","DELETED"]'
 res() { printf '{"Resource":"%s",%s}' "$1" "$E"; }
 SHORT="$(res namespaces.v1.),$(res pods.v1.),$(res customresourcedefinitions.v1.apiextensions.k8s.io)"
@@ -20,7 +21,7 @@ run() { # label whitelist install-at remove-at length   ("-" = not; install-at "
   T0=$(date +%s.%N)
   for b in $BUILDS; do
     mkdir -p "out/$1-$b"
-    (cd "out/$1-$b"; DEBUG=true ../../meshsync-$b -output file -outputFile out.yaml -stopAfter "$5" 2>&1 | perl -MTime::HiRes=time -ne 'BEGIN{$|=1;$s=shift} printf "%.1f %s", time-$s, $_' "$T0" > log) &
+    (cd "out/$1-$b"; mkdir -p home; HOME="$PWD/home" KUBECONFIG="$KC" DEBUG=true ../../meshsync-$b -output file -outputFile out.yaml -stopAfter "$5" 2>&1 | perl -MTime::HiRes=time -ne 'BEGIN{$|=1;$s=shift} printf "%.1f %s", time-$s, $_' "$T0" > log) &
   done
   case $3 in pre|-) ;; *) at "$3"; install; echo "$1: installed at $3 s, done at $(awk -v n="$(date +%s.%N)" -v s="$T0" 'BEGIN{printf "%.1f",n-s}') s";; esac
   [ "$4" != - ] && { at "$4"; remove; }
@@ -41,8 +42,10 @@ case $CASE in
   default) run default "" pre - 240s;;
   iso-start) for i in 1 2 3; do run iso-start-$i "[$ISO]" pre - 25s; done; run iso-later "[$ISO]" 15 40 60s;;
   iso-race)  for d in 0.0 0.1 0.2 0.3 0.4 0.6 1.0; do run iso-race-$d "[$ISO]" $d - 20s; done;;
-  cause)     NOCRD="$(res namespaces.v1.),$(res pods.v1.),$(res meshsyncs.v1alpha1.meshery.io)"
-             for i in 1 2 3; do run no-crd-entry-$i "[$NOCRD]" pre - 20s; run crd-entry-$i "[$ISO]" pre - 20s; done; run default "" pre - 30s;;
+  drop)      for n in 1 2 3; do run default-$n "" pre - 25s; done
+             for n in 1 2 3; do run iso-start-$n "[$ISO]" pre - 15s; done
+             for d in 0.0 0.1 0.3 1.0; do run iso-race-$d "[$ISO]" $d - 15s; done;;
+  cut)       for d in 2.0 4.9; do run cut-short-$d "[$SLOW_NO_ISO]" $d - 145s; done;;
   iso-slow)  run iso-slow-pre "[$SLOW]" pre - 170s; run iso-slow-10 "[$SLOW]" 10 - 200s;;
 esac
 exit $bad

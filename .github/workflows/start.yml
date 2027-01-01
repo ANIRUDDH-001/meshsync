@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [start, later, race-a, race-b, slow, default]
+        case: [iso-start, iso-race, iso-slow]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

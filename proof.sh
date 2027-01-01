@@ -4,7 +4,9 @@ set -u
 E='"Events":["ADDED","MODIFIED","DELETED"]'
 res() { printf '{"Resource":"%s",%s}' "$1" "$E"; }
 SHORT="$(res namespaces.v1.),$(res pods.v1.),$(res customresourcedefinitions.v1.apiextensions.k8s.io)"
-SLOW="$SHORT,$(res widgets.v1.not-served.example.com)"   # one kind the cluster does not serve: a long first pass
+# "iso": the cluster's own meshsyncs CRD is listed too; otherwise its ADDED event alone restarts discovery once, in every build
+ISO="$SHORT,$(res meshsyncs.v1alpha1.meshery.io)"
+SLOW="$ISO,$(res widgets.v1.not-served.example.com)"   # one kind the cluster does not serve: a long first pass
 BUILDS="base before after"; bad=0
 install() { kubectl apply -f crds/sm.yaml > /dev/null; for i in $(seq 1 100); do kubectl apply -f crds/sm-obj.yaml > /dev/null 2>&1 && return; sleep 0.1; done; }
 remove() { kubectl delete crd servicemonitors.monitoring.coreos.com --ignore-not-found > /dev/null; }
@@ -36,5 +38,8 @@ case $CASE in
   race-b)  for d in 1.2 1.5 2.0 3.0; do run race-$d "[$SHORT]" $d - 30s; done;;
   slow)    run slow "[$SLOW]" 10 - 200s;;
   default) run default "" pre - 240s;;
+  iso-start) for i in 1 2 3; do run iso-start-$i "[$ISO]" pre - 25s; done; run iso-later "[$ISO]" 15 40 60s;;
+  iso-race)  for d in 0.0 0.1 0.2 0.3 0.4 0.6 1.0; do run iso-race-$d "[$ISO]" $d - 20s; done;;
+  iso-slow)  run iso-slow-pre "[$SLOW]" pre - 170s; run iso-slow-10 "[$SLOW]" 10 - 200s;;
 esac
 exit $bad

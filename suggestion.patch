@@ -1,0 +1,38 @@
+diff --git a/meshsync/handlers.go b/meshsync/handlers.go
+index 838f4bb..e2749bf 100644
+--- a/meshsync/handlers.go
++++ b/meshsync/handlers.go
+@@ -62,7 +62,15 @@ func (h *Handler) runDiscovery(pipelineCh chan struct{}) {
+ 	defer h.Snapshot.Finish()
+ 	// If discovery exits before Tier-3 detection, release any pending adds
+ 	// so a failed or empty initial run cannot suppress future installs.
+-	defer h.finishInitialTier3Adds(nil)
++	defer func() {
++		select {
++		case <-pipelineCh:
++			// Stopped by a restart or shutdown: the next pass lists the CRDs anew.
++			h.dropInitialTier3Adds()
++		default:
++			h.finishInitialTier3Adds(nil)
++		}
++	}()
+ 	if h.DiscoveryStarter != nil {
+ 		h.DiscoveryStarter(pipelineCh)
+ 		return
+diff --git a/meshsync/tier3.go b/meshsync/tier3.go
+index 79b7386..e7ef5c5 100644
+--- a/meshsync/tier3.go
++++ b/meshsync/tier3.go
+@@ -320,6 +320,12 @@ func (h *Handler) finishInitialTier3Adds(detected []infra.DetectedInfra) {
+ 	}
+ }
+ 
++func (h *Handler) dropInitialTier3Adds() {
++	h.tier3Mu.Lock()
++	h.initialTier3Adds = nil
++	h.tier3Mu.Unlock()
++}
++
+ type delegatedBrokerEvent struct {
+ 	eventType broker.EventType
+ 	infra     infra.DetectedInfra

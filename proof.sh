@@ -41,7 +41,8 @@ case $CASE in
   default) run default "" pre - 240s;;
   iso-start) for i in 1 2 3; do run iso-start-$i "[$ISO]" pre - 25s; done; run iso-later "[$ISO]" 15 40 60s;;
   iso-race)  for d in 0.0 0.1 0.2 0.3 0.4 0.6 1.0; do run iso-race-$d "[$ISO]" $d - 20s; done;;
-  fix)       run default "" pre - 30s; run iso-start "[$ISO]" pre - 20s; run cut-short "[$SLOW_NO_ISO]" pre - 140s; for d in 0.0 0.1 0.3 1.0; do run iso-race-$d "[$ISO]" $d - 20s; done;;
+  cause)     NOCRD="$(res namespaces.v1.),$(res pods.v1.),$(res meshsyncs.v1alpha1.meshery.io)"
+             for i in 1 2 3; do run no-crd-entry-$i "[$NOCRD]" pre - 20s; run crd-entry-$i "[$ISO]" pre - 20s; done; run default "" pre - 30s;;
   iso-slow)  run iso-slow-pre "[$SLOW]" pre - 170s; run iso-slow-10 "[$SLOW]" 10 - 200s;;
 esac
 exit $bad

@@ -1,0 +1,865 @@
+diff --git a/docs/agent-instructions/architecture.md b/docs/agent-instructions/architecture.md
+index 954e91b..da48bad 100644
+--- a/docs/agent-instructions/architecture.md
++++ b/docs/agent-instructions/architecture.md
+@@ -106,7 +106,7 @@ File mode only. `Run` returns once every resource type is loaded and written, or
+ - The CRD watch starts alongside discovery. Until the first pass finishes, `initialTier3Adds` records enabled indicator adds that would otherwise request a restart. Discovery removes the indicators it detected and requests one resync if any remain, covering installs that raced the initial list. After that, a newly installed indicator outside the current coverage or the deletion of an active indicator requests reconciliation. Replayed adds and modifications do not restart discovery.
+ - `Handler` tracks active Tier-3 pipelines in `tier3Managers map[string]*tier3Pipeline` (guarded by `tier3Mu`, waited on via `tier3Wg`). Each `tier3Pipeline` owns a `stopCh` closed once via `sync.Once`.
+ - After `startDiscovery` updates `h.stores`, it reads `loadDiscoveryConfig()` (from `Handler.watchList.Discovery` under `configMu`, falling back to `config.DiscoveryKey`). When `DiscoveryConfig` is absent or not in `tiered` mode, any running Tier-3 pipelines are shut down and the legacy whitelist/blacklist path runs unchanged (no-op by default).
+-- When `DiscoveryConfig` is active in `tiered` mode, `runInfraDetectionAndTier3` calls `infra.Detect` over the synced stores, keeps only detected + enabled + non-delegated infrastructure whose `scopedTier3Configs` is non-empty (preferring explicit entries under `pipelineConfigs[d.Tier3ResourceKey]` and otherwise deriving default Tier-3 entries from `d.MatchedCRDs`, mapped under `config.LocalResourceKey` so `pipeline.New` registers the informers), stops/removes pipelines for infrastructure that disappeared or was disabled, restarts a running manager when its normalized (sorted, deduplicated) scoped `PipelineConfig` entries change (including `PublishTo`, `Events`, or `Tier`), and starts new scoped pipelines via `pipeline.New` on their own `stopCh`. Existing running managers with equivalent scoped entries are left untouched.
++- When `DiscoveryConfig` is active in `tiered` mode, `runInfraDetectionAndTier3` calls `infra.Detect` over the synced stores (`infraDetectionStores` adds the installed CRDs, listed once per discovery run and not published, when the run does not watch `customresourcedefinitions`; the default watch-list does not name them. If that list fails, `ErrListCRDs` is logged and the detected infrastructure stays as it was), keeps only detected + enabled + non-delegated infrastructure whose `scopedTier3Configs` is non-empty (preferring explicit entries under `pipelineConfigs[d.Tier3ResourceKey]` and otherwise deriving default Tier-3 entries from `d.MatchedCRDs`, mapped under `config.LocalResourceKey` so `pipeline.New` registers the informers), stops/removes pipelines for infrastructure that disappeared or was disabled, restarts a running manager when its normalized (sorted, deduplicated) scoped `PipelineConfig` entries change (including `PublishTo`, `Events`, or `Tier`), and starts new scoped pipelines via `pipeline.New` on their own `stopCh`. Existing running managers with equivalent scoped entries are left untouched.
+ - Both `Handler.Run` (in its defer chain) and `Handler.restartDiscovery` call `ShutdownTier3Pipelines()` after `h.discoveryWg.Wait()` and before shutting down or replacing the shared informer factory, ensuring all Tier-3 goroutines exit cleanly and no stale `tier3Managers` remain across factory replacement. If `updateInformer()` fails during `restartDiscovery`, MeshSync logs the error, drains the output queue, and skips starting a new pipeline rather than binding to the stopped informer factory (a subsequent resync retries).
+ - Adapter-delegated Tier-3 (`DelegateToAdapter: true`): `runInfraDetectionAndTier3` reconciles `tier3Delegated` under `tier3Mu` and publishes `broker.Message{ObjectType: broker.InfraDetected, EventType: ..., Object: *broker.DetectedInfraPayload}` to `config.DefaultInfraDetectedSubject` (`meshery.meshsync.infra-detected`) only on state transitions (`broker.Add` on detection, `broker.Update` when matched indicators change, `broker.Delete` on undetect/disable/mode switch), avoiding duplicate NATS publishes on steady-state resyncs. `ShutdownTier3Pipelines()` preserves `tier3Delegated` across informer-factory restarts, while `Publish` failures roll back the pending transition so the next resync retries. Publishing is fire-and-forget (non-fatal if `Broker` is nil or `Publish` fails). Note: `DefaultSignatures()` currently leaves `DelegateToAdapter` false, so production activation awaits a signature or configuration enabling delegation.
+ - Out of scope (tracked separately): per-kind `Depth` / `PartialObjectMetadata` informers (`#681`), and typed `TierConfig` CRD schemas (`meshery/schemas` + `meshery/meshery-operator`).
+diff --git a/helpers/component_info.json b/helpers/component_info.json
+index e898b1f..d6b0e5b 100644
+--- a/helpers/component_info.json
++++ b/helpers/component_info.json
+@@ -1,5 +1,5 @@
+ {
+   "name": "meshsync",
+   "type": "controller",
+-  "next_error_code": 1046
++  "next_error_code": 1047
+ }
+\ No newline at end of file
+diff --git a/internal/pipeline/snapshot.go b/internal/pipeline/snapshot.go
+index 5727768..59db165 100644
+--- a/internal/pipeline/snapshot.go
++++ b/internal/pipeline/snapshot.go
+@@ -64,6 +64,7 @@ type Snapshot struct {
+ 	groups   map[schema.GroupVersion]groupLookup
+ 	entries  map[string]*snapshotEntry
+ 	err      error
++	stopped  bool
+ 	finished bool
+ 	result   SnapshotResult
+ }
+@@ -341,6 +342,17 @@ func (s *Snapshot) Fail(err error) {
+ 	s.err = err
+ }
+ 
++// Interrupt records that the run was stopped before discovery was done, although
++// every resource watched so far may be loaded. The run is not complete then.
++func (s *Snapshot) Interrupt() {
++	if s == nil {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.stopped = true
++}
++
+ // Finish records what was loaded and closes Done, which tells the Handler to
+ // shut down. Call it after the last wait; further calls do nothing.
+ func (s *Snapshot) Finish() {
+@@ -392,9 +404,12 @@ func (s *Snapshot) loadResultLocked() SnapshotResult {
+ 	s.sortEntriesLocked(&result)
+ 	slices.Sort(result.Missing)
+ 	slices.Sort(result.Skipped)
+-	result.Complete = s.err == nil && result.Loaded > 0 && len(result.Missing) == 0
++	result.Complete = s.err == nil && !s.stopped && result.Loaded > 0 && len(result.Missing) == 0
+ 	if !result.Complete {
+ 		result.Cause = s.ctx.Err()
++		if result.Cause == nil && s.stopped {
++			result.Cause = context.Canceled
++		}
+ 	}
+ 	return result
+ }
+diff --git a/internal/pipeline/snapshot_test.go b/internal/pipeline/snapshot_test.go
+index 8ade7f6..a0f603e 100644
+--- a/internal/pipeline/snapshot_test.go
++++ b/internal/pipeline/snapshot_test.go
+@@ -53,6 +53,7 @@ type snapshotRun struct {
+ 	timeout   time.Duration  // defaults to 5s
+ 	emit      discovery.EmitFunc
+ 	stopped   bool // stop was signaled before the run
++	interrupt bool // discovery was stopped after this pipeline had loaded
+ }
+ 
+ func serve(resources ...string) ResourceLookup {
+@@ -129,6 +130,9 @@ func (r snapshotRun) run(t *testing.T) SnapshotResult {
+ 	configs = snapshot.Admit(configs, filtration.ResourceSet)
+ 	result := New(newTestLogger(t), factory, r.emit, configs, stopCh, "test-cluster", filtration, WithSnapshot(snapshot)).Run()
+ 	require.NoError(t, result.Error)
++	if r.interrupt {
++		snapshot.Interrupt()
++	}
+ 	snapshot.Finish()
+ 	return snapshot.Result()
+ }
+@@ -372,6 +376,11 @@ func TestSnapshot_StoppedBeforeCompletion(t *testing.T) {
+ 	assert.Equal(t, SnapshotResult{Missing: []string{gadgetsName}, Cause: context.Canceled}, result)
+ }
+ 
++func TestSnapshot_InterruptedRunIsNotComplete(t *testing.T) {
++	result := snapshotRun{configs: []string{widgetsName}, objects: 1, interrupt: true}.run(t)
++	assert.Equal(t, SnapshotResult{Loaded: 1, Cause: context.Canceled}, result)
++}
++
+ func TestSnapshot_UnreachableAPIServerIsAnError(t *testing.T) {
+ 	result := snapshotRun{
+ 		configs: []string{widgetsName, othersName},
+diff --git a/meshsync/discovery.go b/meshsync/discovery.go
+index db2135b..3431521 100644
+--- a/meshsync/discovery.go
++++ b/meshsync/discovery.go
+@@ -175,7 +175,11 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
+ 	h.setLastDiscoveryError("")
+ 	h.sendInventories(pipelineCh, data)
+ 	if discoveryCfg := h.loadDiscoveryConfig(); discoveryCfg != nil {
+-		h.runInfraDetectionAndTier3(discoveryCfg, data)
++		detectionStores, ok := h.infraDetectionStores(pipelineCh, discoveryCfg, data)
++		if !ok {
++			return
++		}
++		h.runInfraDetectionAndTier3(discoveryCfg, detectionStores)
+ 		h.waitForSnapshotTier3()
+ 		return
+ 	}
+diff --git a/meshsync/error.go b/meshsync/error.go
+index 726c34a..f0ed152 100644
+--- a/meshsync/error.go
++++ b/meshsync/error.go
+@@ -39,6 +39,7 @@ var (
+ 	ErrNilPipelineResultCode = "1031"
+ 	ErrWatchCRDsCode         = "1040"
+ 	ErrNilEmitFuncCode       = "1041"
++	ErrListCRDsCode          = "1046"
+ 
+ 	ErrInvalidRequest = errors.New(ErrInvalidRequestCode, errors.Alert, []string{"Request is invalid"}, []string{}, []string{"Stale request on the broker"}, []string{"Make sure the request format is correctly configured"})
+ )
+@@ -99,6 +100,10 @@ func ErrWatchCRDs(err error) error {
+ 	return errors.New(ErrWatchCRDsCode, errors.Alert, []string{"Error watching CustomResourceDefinitions"}, details, []string{"The watch expired or the Kubernetes API server returned an error"}, []string{"No action is usually needed: MeshSync re-establishes the CRD watch with backoff"})
+ }
+ 
++func ErrListCRDs(err error) error {
++	return errors.New(ErrListCRDsCode, errors.Alert, []string{"Error listing CustomResourceDefinitions; tiered discovery could not look for installed infrastructure"}, errutil.AppendError([]string{}, err), []string{"MeshSync is not allowed to list CustomResourceDefinitions, or the Kubernetes API server did not answer"}, []string{"Allow MeshSync's service account to list customresourcedefinitions in apiextensions.k8s.io; MeshSync tries again by itself, except in a one-shot run"})
++}
++
+ func ErrNilClient() error {
+ 	return errors.New(ErrNilClientCode, errors.Alert, []string{"Kubernetes client is nil"}, []string{"Handler has no active kubernetes client initialized"}, []string{"Handler was invoked with an uninitialized or nil Kubernetes client"}, []string{"Supply a valid Kubernetes client to meshsync.New"})
+ }
+diff --git a/meshsync/handlers.go b/meshsync/handlers.go
+index 838f4bb..ca3b3df 100644
+--- a/meshsync/handlers.go
++++ b/meshsync/handlers.go
+@@ -866,19 +866,19 @@ func (h *Handler) watchCRDsIteration() error {
+ 	}
+ }
+ 
++var crdResource = schema.GroupVersionResource{
++	Group:    "apiextensions.k8s.io",
++	Version:  "v1",
++	Resource: "customresourcedefinitions",
++}
++
+ func (h *Handler) createCRDWatcher(
+ 	ctx context.Context,
+ ) (watch.Interface, error) {
+ 	if h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
+ 		return nil, ErrNilClient()
+ 	}
+-	return h.kubeClient.DynamicKubeClient.Resource(
+-		schema.GroupVersionResource{
+-			Group:    "apiextensions.k8s.io",
+-			Version:  "v1",
+-			Resource: "customresourcedefinitions",
+-		},
+-	).Watch(ctx, metav1.ListOptions{})
++	return h.kubeClient.DynamicKubeClient.Resource(crdResource).Watch(ctx, metav1.ListOptions{})
+ }
+ 
+ func isCRDMutationEvent(t watch.EventType) bool {
+diff --git a/meshsync/meshsync.go b/meshsync/meshsync.go
+index b4cbb4d..b52dee2 100644
+--- a/meshsync/meshsync.go
++++ b/meshsync/meshsync.go
+@@ -107,6 +107,7 @@ type Handler struct {
+ 	tier3Starter            func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})
+ 	delegatedRetryBaseDelay time.Duration
+ 	delegatedRetryMaxDelay  time.Duration
++	crdRetryDelay           time.Duration
+ 
+ 	// extraStop is the optional stop signal set by SetStopChannel; stopCh is
+ 	// the resolved signal every loop selects on, built once by stopSignal.
+diff --git a/meshsync/snapshot_test.go b/meshsync/snapshot_test.go
+index 83cd58f..51b0a4d 100644
+--- a/meshsync/snapshot_test.go
++++ b/meshsync/snapshot_test.go
+@@ -9,6 +9,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/meshery/meshkit/broker"
++	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
+ 	internalconfig "github.com/meshery/meshsync/internal/config"
+ 	"github.com/meshery/meshsync/internal/infra"
+ 	"github.com/meshery/meshsync/internal/pipeline"
+@@ -98,12 +99,14 @@ func TestOneShotRunWaitsForTier3(t *testing.T) {
+ 		map[schema.GroupVersionResource]string{
+ 			queueTestGVR: queueTestListKind,
+ 			{Group: widgetGroup, Version: "v1", Resource: widgetPlural}: "WidgetList",
++			crdResource: "CustomResourceDefinitionList",
+ 		},
+ 		newQueueTestResource("cm", "1"), widget,
+ 	)
+ 
+ 	recorder := &emitRecorder{}
+ 	h, _, _ := newQueueWiringTestHandler(t, client, recorder.emit)
++	h.kubeClient = &mesherykube.Client{DynamicKubeClient: client}
+ 	h.informer = dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, metav1.NamespaceAll, nil)
+ 	h.DisableQueue = true
+ 	h.Snapshot = newTestSnapshot(queueTestResourceName, widgetPlural)
+diff --git a/meshsync/tier3.go b/meshsync/tier3.go
+index 79b7386..7ce40cc 100644
+--- a/meshsync/tier3.go
++++ b/meshsync/tier3.go
+@@ -16,6 +16,8 @@ package meshsync
+ 
+ import (
+ 	"cmp"
++	"context"
++	"maps"
+ 	"slices"
+ 	"strings"
+ 	"sync"
+@@ -25,10 +27,22 @@ import (
+ 	"github.com/meshery/meshsync/internal/config"
+ 	"github.com/meshery/meshsync/internal/infra"
+ 	"github.com/meshery/meshsync/internal/pipeline"
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+ 	"k8s.io/apimachinery/pkg/watch"
+ 	"k8s.io/client-go/tools/cache"
+ )
+ 
++const (
++	// crdPageSize is small because a CRD carries its schema and can be 1 MB.
++	crdPageSize = 50
++	// crdListTimeout is for an API server that stops answering.
++	crdListTimeout = 2 * time.Minute
++	// crdRetryDelay is the first wait after a failed list; it doubles up to crdRetryMaxDelay.
++	crdRetryDelay    = 5 * time.Second
++	crdRetryMaxDelay = 5 * time.Minute
++)
++
+ type tier3Pipeline struct {
+ 	stopCh   chan struct{}
+ 	stopOnce sync.Once
+@@ -94,6 +108,13 @@ func (h *Handler) loadDiscoveryConfigLocked() *config.DiscoveryConfig {
+ 	return &stored
+ }
+ 
++// currentBlackList returns a copy of the watch-list blacklist.
++func (h *Handler) currentBlackList() []string {
++	h.configMu.Lock()
++	defer h.configMu.Unlock()
++	return slices.Clone(h.BlackList)
++}
++
+ func isBlacklisted(blackList []string, name string) bool {
+ 	return slices.ContainsFunc(blackList, func(entry string) bool {
+ 		return strings.TrimSpace(entry) == name
+@@ -258,6 +279,102 @@ func (h *Handler) infraSignatures() []infra.InfraSignature {
+ 	return infra.DefaultSignatures()
+ }
+ 
++// infraDetectionStores returns the stores to detect infrastructure in: those of
++// the discovery run, and the installed CRDs if the run does not watch them. The
++// watch-list decides what MeshSync publishes, and tiered mode has to find the
++// infrastructure either way, so these CRDs are read for detection only.
++//
++// A failed read is tried again until the run ends, because a resync has stopped the
++// Tier-3 pipelines by then and nothing else would start them again. A one-shot run
++// fails instead: it has a deadline, and its caller sees the error.
++//
++// It returns false if the CRDs could not be read. Then nothing is known about
++// the infrastructure, and what was detected before must stay as it is.
++func (h *Handler) infraDetectionStores(runCh <-chan struct{}, discoveryCfg *config.DiscoveryConfig, stores map[string]cache.Store) (map[string]cache.Store, bool) {
++	if discoveryCfg.Mode != config.DiscoveryModeTiered || watchesCRDs(stores) {
++		return stores, true
++	}
++	if h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
++		h.failDiscovery(ErrNilClient())
++		return nil, false
++	}
++
++	ctx, cancel := h.sessionContext(runCh)
++	defer cancel()
++	delay := cmp.Or(h.crdRetryDelay, crdRetryDelay)
++	for {
++		crds, err := h.listCRDs(ctx)
++		if err == nil {
++			h.setLastDiscoveryError("") // of a read that failed before this one
++			detectionStores := map[string]cache.Store{infra.CRDDefinitionsStoreKey: crds}
++			maps.Copy(detectionStores, stores)
++			return detectionStores, true
++		}
++		if ctx.Err() == nil {
++			h.failDiscovery(ErrListCRDs(err))
++			if h.Snapshot != nil {
++				return nil, false
++			}
++		}
++		if !sleepContext(ctx, delay) {
++			// The run ended, or the handler stopped. That is no failure of the list, but
++			// a one-shot run has not looked for the infrastructure then.
++			h.Snapshot.Interrupt()
++			return nil, false
++		}
++		delay = min(2*delay, crdRetryMaxDelay)
++	}
++}
++
++// watchesCRDs reports whether the discovery run keeps the installed CRDs in a store.
++func watchesCRDs(stores map[string]cache.Store) bool {
++	return stores[infra.CRDDefinitionsStoreKey] != nil || stores[infra.LegacyCRDDefinitionsStoreKey] != nil
++}
++
++// sleepContext waits for delay. It returns false if ctx ends first.
++func sleepContext(ctx context.Context, delay time.Duration) bool {
++	if ctx.Err() != nil {
++		return false
++	}
++	select {
++	case <-ctx.Done():
++		return false
++	case <-time.After(delay):
++		return true
++	}
++}
++
++// listCRDs reads all CRDs, a page at a time. The API server forgets where a list
++// was after some minutes; the list starts from the beginning then, once.
++func (h *Handler) listCRDs(ctx context.Context) (cache.Store, error) {
++	ctx, cancel := context.WithTimeout(ctx, crdListTimeout)
++	defer cancel()
++	crds, err := h.listCRDPages(ctx)
++	if apierrors.IsGone(err) || apierrors.IsResourceExpired(err) {
++		return h.listCRDPages(ctx)
++	}
++	return crds, err
++}
++
++func (h *Handler) listCRDPages(ctx context.Context) (cache.Store, error) {
++	crds := cache.NewStore(cache.MetaNamespaceKeyFunc)
++	options := metav1.ListOptions{Limit: crdPageSize}
++	for {
++		page, err := h.kubeClient.DynamicKubeClient.Resource(crdResource).List(ctx, options)
++		if err != nil {
++			return nil, err
++		}
++		for i := range page.Items {
++			if err := crds.Add(&page.Items[i]); err != nil {
++				return nil, err
++			}
++		}
++		if options.Continue = page.GetContinue(); options.Continue == "" {
++			return crds, nil
++		}
++	}
++}
++
+ // runInfraDetectionAndTier3 detects installed infrastructure from already-synced
+ // informer stores, starts scoped Tier-3 pipelines for newly detected and
+ // enabled infrastructure, and stops/removes pipelines for infrastructure that
+@@ -292,7 +409,7 @@ func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig
+ 		return
+ 	}
+ 
+-	h.reconcileTier3Managers(desired, pipelineConfigs)
++	h.reconcileTier3Managers(desired, pipelineConfigs, h.currentBlackList())
+ 	h.finishInitialTier3Adds(detected)
+ }
+ 
+@@ -587,7 +704,7 @@ func equalDetectedInfra(a, b infra.DetectedInfra) bool {
+ 		slices.Equal(a.MatchedLabelPairs, b.MatchedLabelPairs)
+ }
+ 
+-func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra, pipelineConfigs map[string]config.PipelineConfigs) {
++func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra, pipelineConfigs map[string]config.PipelineConfigs, blackList []string) {
+ 	h.tier3Mu.Lock()
+ 	if h.tier3Managers == nil {
+ 		h.tier3Managers = make(map[string]*tier3Pipeline)
+@@ -603,7 +720,7 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
+ 	}
+ 
+ 	for name, d := range desired {
+-		scoped := scopedTier3Configs(d, pipelineConfigs)
++		scoped := scopedTier3Configs(d, pipelineConfigs, blackList)
+ 		nextEntries := normalizeScopedEntries(scoped)
+ 		if mgr, running := h.tier3Managers[name]; running {
+ 			if equalPipelineConfigs(mgr.entries, nextEntries) {
+@@ -678,23 +795,10 @@ func equalPipelineConfigs(a, b config.PipelineConfigs) bool {
+ // from d.MatchedCRDs so standard startup and reload paths (which populate only
+ // "global" and "local") work out of the box. Any resource already registered in
+ // the primary global or local pipeline is skipped to avoid attaching duplicate
+-// event handlers to the same shared informer.
+-func scopedTier3Configs(d infra.DetectedInfra, all map[string]config.PipelineConfigs) map[string]config.PipelineConfigs {
+-	var raw config.PipelineConfigs
+-	if d.Tier3ResourceKey != "" && len(all) > 0 && len(all[d.Tier3ResourceKey]) > 0 {
+-		raw = slices.Clone(all[d.Tier3ResourceKey])
+-	} else if len(d.MatchedCRDs) > 0 {
+-		raw = make(config.PipelineConfigs, 0, len(d.MatchedCRDs))
+-		for _, crd := range d.MatchedCRDs {
+-			raw = append(raw, config.PipelineConfig{
+-				Name:      crd,
+-				PublishTo: config.DefaultPublishingSubject,
+-				Events:    config.DefaultEvents,
+-				Tier:      config.Tier3,
+-			})
+-		}
+-	}
+-
++// event handlers to the same shared informer. A derived entry that the watch-list
++// blacklists is skipped too; the infrastructure's other entries stay.
++func scopedTier3Configs(d infra.DetectedInfra, all map[string]config.PipelineConfigs, blackList []string) map[string]config.PipelineConfigs {
++	raw := tier3Entries(d, all, blackList)
+ 	global := all[config.GlobalResourceKey]
+ 	local := all[config.LocalResourceKey]
+ 	entries := make(config.PipelineConfigs, 0, len(raw))
+@@ -712,6 +816,27 @@ func scopedTier3Configs(d infra.DetectedInfra, all map[string]config.PipelineCon
+ 	}
+ }
+ 
++// tier3Entries returns the configured entries of a detected infrastructure or, if
++// there are none, entries derived from its CRDs without the blacklisted ones.
++func tier3Entries(d infra.DetectedInfra, all map[string]config.PipelineConfigs, blackList []string) config.PipelineConfigs {
++	if d.Tier3ResourceKey != "" && len(all[d.Tier3ResourceKey]) > 0 {
++		return slices.Clone(all[d.Tier3ResourceKey])
++	}
++	entries := make(config.PipelineConfigs, 0, len(d.MatchedCRDs))
++	for _, crd := range d.MatchedCRDs {
++		if isBlacklisted(blackList, crd) {
++			continue
++		}
++		entries = append(entries, config.PipelineConfig{
++			Name:      crd,
++			PublishTo: config.DefaultPublishingSubject,
++			Events:    config.DefaultEvents,
++			Tier:      config.Tier3,
++		})
++	}
++	return entries
++}
++
+ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]config.PipelineConfigs, stopCh chan struct{}) {
+ 	if h.tier3Starter != nil {
+ 		h.tier3Starter(name, pipelineConfigs, stopCh)
+diff --git a/meshsync/tier3_crds_test.go b/meshsync/tier3_crds_test.go
+new file mode 100644
+index 0000000..1a7ef17
+--- /dev/null
++++ b/meshsync/tier3_crds_test.go
+@@ -0,0 +1,342 @@
++// Copyright Meshery Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package meshsync
++
++import (
++	"context"
++	"errors"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/meshery/meshkit/broker"
++	meshkiterrors "github.com/meshery/meshkit/errors"
++	"github.com/meshery/meshkit/logger"
++	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
++	"github.com/meshery/meshsync/internal/config"
++	"github.com/meshery/meshsync/internal/discovery"
++	"github.com/meshery/meshsync/internal/infra"
++	"github.com/meshery/meshsync/pkg/model"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
++	"k8s.io/apimachinery/pkg/runtime"
++	"k8s.io/apimachinery/pkg/runtime/schema"
++	"k8s.io/client-go/dynamic"
++	"k8s.io/client-go/dynamic/dynamicinformer"
++	dynamicfake "k8s.io/client-go/dynamic/fake"
++	k8stesting "k8s.io/client-go/testing"
++)
++
++type errorCaptureLogger struct {
++	logger.Handler
++	mu     sync.Mutex
++	errors []error
++}
++
++func (l *errorCaptureLogger) Error(err error) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	l.errors = append(l.errors, err)
++}
++
++func (l *errorCaptureLogger) codes() []string {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	codes := make([]string, 0, len(l.errors))
++	for _, err := range l.errors {
++		codes = append(codes, meshkiterrors.GetCode(err))
++	}
++	return codes
++}
++
++// tier3CRDCluster is a fake cluster with Istio's VirtualService CRD and one
++// VirtualService, watched with the given watch-list.
++type tier3CRDCluster struct {
++	handler *Handler
++	client  *dynamicfake.FakeDynamicClient
++	log     *errorCaptureLogger
++
++	mu        sync.Mutex
++	published []string
++}
++
++func newTier3CRDCluster(t *testing.T, mode config.DiscoveryMode, watchList ...string) *tier3CRDCluster {
++	t.Helper()
++	base, err := logger.New("meshsync-tier3-crds-test", logger.Options{})
++	require.NoError(t, err)
++
++	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
++		{Version: "v1", Resource: "namespaces"}:                                               "NamespaceList",
++		{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}: "CustomResourceDefinitionList",
++		{Group: testIstioGroup, Version: testIstioVSVersion, Resource: testIstioVSPlural}:     testIstioVSListKind,
++	}, newTestIstioCRD(t), newTestVirtualService(testReviewsVSName, "default"))
++
++	h, _ := newTier3TestHandler(t)
++	h.tier3Starter = nil
++	c := &tier3CRDCluster{handler: h, client: client, log: &errorCaptureLogger{Handler: base}}
++	h.Log = c.log
++	h.kubeClient = &mesherykube.Client{DynamicKubeClient: client}
++	h.informer = dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, "", nil)
++	h.SetEmitFunc(discovery.EmitFunc(func(r model.DiscoveredResource, _ broker.EventType, _ config.PipelineConfig) error {
++		c.mu.Lock()
++		defer c.mu.Unlock()
++		c.published = append(c.published, r.Kind)
++		return nil
++	}))
++	h.DisableQueue = true
++
++	var pipelines config.PipelineConfigs
++	for _, name := range watchList {
++		pipelines = append(pipelines, config.PipelineConfig{Name: name, PublishTo: config.DefaultPublishingSubject, Events: config.DefaultEvents})
++	}
++	require.NoError(t, h.Config.SetObject(config.ResourcesKey, map[string]config.PipelineConfigs{config.GlobalResourceKey: pipelines}))
++	if mode != "" {
++		require.NoError(t, h.Config.SetObject(config.DiscoveryKey, config.DiscoveryConfig{Mode: mode}))
++	}
++	return c
++}
++
++func newTestIstioCRD(t *testing.T) *unstructured.Unstructured {
++	t.Helper()
++	store := newTestCRDStore(t, struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion})
++	return store.List()[0].(*unstructured.Unstructured)
++}
++
++func (c *tier3CRDCluster) discover(t *testing.T) {
++	t.Helper()
++	pipelineCh := make(chan struct{})
++	t.Cleanup(func() {
++		c.handler.ShutdownTier3Pipelines()
++		close(pipelineCh)
++		c.handler.ShutdownInformer()
++	})
++	c.handler.startDiscovery(pipelineCh)
++}
++
++func (c *tier3CRDCluster) kinds() []string {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return append([]string{}, c.published...)
++}
++
++func (c *tier3CRDCluster) crdLists() int {
++	n := 0
++	for _, action := range c.client.Actions() {
++		if action.Matches("list", "customresourcedefinitions") {
++			n++
++		}
++	}
++	return n
++}
++
++func (c *tier3CRDCluster) active(name string) bool {
++	c.handler.tier3Mu.Lock()
++	defer c.handler.tier3Mu.Unlock()
++	_, ok := c.handler.tier3Managers[name]
++	return ok
++}
++
++// The default watch-list does not name the CRDs, and a custom one need not.
++func TestTier3_DetectsWhenWatchListLacksCRDs(t *testing.T) {
++	c := newTier3CRDCluster(t, config.DiscoveryModeTiered, infra.NamespacesStoreKey)
++	c.discover(t)
++
++	assert.Eventually(t, func() bool { return len(c.kinds()) > 0 }, testWaitTimeout, testWaitTimeout/100)
++	assert.Equal(t, []string{"VirtualService"}, c.kinds(), "the CRDs are read for detection only")
++	assert.NotContains(t, c.handler.stores, infra.CRDDefinitionsStoreKey, "a consumer would get an inventory of CRDs it never received")
++	assert.Equal(t, 1, c.crdLists())
++	assert.Empty(t, c.log.codes())
++}
++
++func TestTier3_ReadsCRDsOnlyWhenNeeded(t *testing.T) {
++	t.Run("the watch-list has the CRDs", func(t *testing.T) {
++		c := newTier3CRDCluster(t, config.DiscoveryModeTiered, infra.NamespacesStoreKey, infra.CRDDefinitionsStoreKey)
++		c.discover(t)
++		assert.True(t, c.active(infra.InfraIstio))
++		assert.Equal(t, 1, c.crdLists(), "only the informer lists them")
++	})
++	for _, mode := range []config.DiscoveryMode{"", config.DiscoveryModeWhitelistBlacklist} {
++		t.Run("mode "+string(mode), func(t *testing.T) {
++			c := newTier3CRDCluster(t, mode, infra.NamespacesStoreKey)
++			c.discover(t)
++			assert.False(t, c.active(infra.InfraIstio))
++			assert.Zero(t, c.crdLists())
++		})
++	}
++}
++
++// crdLister answers a list of the CRDs itself: the fake client drops the context
++// and the page asked for.
++type crdLister struct {
++	dynamic.Interface
++	list func(context.Context, metav1.ListOptions) (*unstructured.UnstructuredList, error)
++}
++
++func (c *crdLister) Resource(gvr schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
++	return &crdListerResource{c.Interface.Resource(gvr), c.list}
++}
++
++type crdListerResource struct {
++	dynamic.NamespaceableResourceInterface
++	list func(context.Context, metav1.ListOptions) (*unstructured.UnstructuredList, error)
++}
++
++func (r *crdListerResource) List(ctx context.Context, options metav1.ListOptions) (*unstructured.UnstructuredList, error) {
++	return r.list(ctx, options)
++}
++
++// secondPage is the continue token of a list with two pages.
++const secondPage = "page 2"
++
++func TestTier3_ReadsEveryPageOfCRDs(t *testing.T) {
++	c := newTier3CRDCluster(t, config.DiscoveryModeTiered, infra.NamespacesStoreKey)
++	pages := map[string]*unstructured.UnstructuredList{"": {}, secondPage: {}}
++	pages[""].SetContinue(secondPage)
++	pages[secondPage].Items = []unstructured.Unstructured{*newTestIstioCRD(t)}
++	var asked []metav1.ListOptions
++	c.handler.kubeClient.DynamicKubeClient = &crdLister{c.client, func(_ context.Context, options metav1.ListOptions) (*unstructured.UnstructuredList, error) {
++		asked = append(asked, options)
++		return pages[options.Continue], nil
++	}}
++	c.discover(t)
++
++	assert.Equal(t, []metav1.ListOptions{{Limit: crdPageSize}, {Limit: crdPageSize, Continue: secondPage}}, asked)
++	assert.True(t, c.active(infra.InfraIstio))
++}
++
++// A cluster with many CRDs can take longer than the API server keeps the list for.
++func TestTier3_StartsOverOnceWhenThePageExpires(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		expired int
++		found   bool
++	}{{"once", 1, true}, {"every time", 9, false}} {
++		t.Run(tc.name, func(t *testing.T) {
++			c := newTier3CRDCluster(t, config.DiscoveryModeTiered, infra.NamespacesStoreKey)
++			c.handler.crdRetryDelay = time.Hour
++			c.handler.Snapshot = newTestSnapshot()
++			first := &unstructured.UnstructuredList{}
++			first.SetContinue(secondPage)
++			var asked []string
++			c.handler.kubeClient.DynamicKubeClient = &crdLister{c.client, func(_ context.Context, options metav1.ListOptions) (*unstructured.UnstructuredList, error) {
++				asked = append(asked, options.Continue)
++				if options.Continue == "" {
++					return first, nil
++				}
++				if tc.expired--; tc.expired >= 0 {
++					return nil, apierrors.NewResourceExpired("the provided continue parameter is too old")
++				}
++				return &unstructured.UnstructuredList{Items: []unstructured.Unstructured{*newTestIstioCRD(t)}}, nil
++			}}
++			stores, ok := c.handler.infraDetectionStores(nil, c.handler.loadDiscoveryConfig(), nil)
++
++			assert.Equal(t, []string{"", secondPage, "", secondPage}, asked)
++			assert.Equal(t, tc.found, ok)
++			if tc.found {
++				assert.Len(t, stores[infra.CRDDefinitionsStoreKey].List(), 1)
++			}
++		})
++	}
++}
++
++// Nothing else would start the Tier-3 pipelines again, which a resync has stopped.
++func TestTier3_ReadsCRDsAgainAfterAFailure(t *testing.T) {
++	c := newTier3CRDCluster(t, config.DiscoveryModeTiered, infra.NamespacesStoreKey)
++	c.handler.crdRetryDelay = time.Millisecond
++	failures := 2
++	c.client.PrependReactor("list", "customresourcedefinitions", func(k8stesting.Action) (bool, runtime.Object, error) {
++		failures--
++		return failures >= 0, nil, errors.New("the API server is starting")
++	})
++	c.discover(t)
++
++	assert.True(t, c.active(infra.InfraIstio))
++	assert.Equal(t, []string{ErrListCRDsCode, ErrListCRDsCode}, c.log.codes())
++	assert.Empty(t, c.handler.StatusSnapshot().LastDiscoveryError, "the read worked in the end")
++}
++
++// The blacklist holds for what tiered mode finds by itself, and only for that.
++func TestTier3_KeepsBlacklistedKindsOut(t *testing.T) {
++	const gateways = "gateways.v1." + testIstioGroup
++	c := newTier3CRDCluster(t, config.DiscoveryModeTiered, infra.NamespacesStoreKey)
++	c.handler.BlackList = []string{infra.CRDDefinitionsStoreKey, testIstioVSName}
++	c.discover(t)
++	assert.False(t, c.active(infra.InfraIstio))
++	assert.Empty(t, c.log.codes())
++
++	scoped := scopedTier3Configs(infra.DetectedInfra{MatchedCRDs: []string{testIstioVSName, gateways}}, nil, c.handler.currentBlackList())
++	require.Len(t, scoped[config.LocalResourceKey], 1)
++	assert.Equal(t, gateways, scoped[config.LocalResourceKey][0].Name)
++}
++
++func TestTier3_ReportsAMissingClient(t *testing.T) {
++	c := newTier3CRDCluster(t, config.DiscoveryModeTiered, infra.NamespacesStoreKey)
++	c.handler.kubeClient = nil
++	c.discover(t)
++	assert.Equal(t, []string{ErrNilClientCode}, c.log.codes())
++}
++
++// Not knowing the CRDs is no reason to report infrastructure as gone.
++func TestTier3_KeepsStateWhenCRDsCannotBeRead(t *testing.T) {
++	c := newTier3CRDCluster(t, config.DiscoveryModeTiered, infra.NamespacesStoreKey)
++	c.client.PrependReactor("list", "customresourcedefinitions", func(k8stesting.Action) (bool, runtime.Object, error) {
++		return true, nil, errors.New("forbidden")
++	})
++	mb := &mockTier3Broker{}
++	c.handler.Broker = mb
++	c.handler.tier3Delegated = map[string]infra.DetectedInfra{infra.InfraLinkerd: {Name: infra.InfraLinkerd}}
++	c.handler.Snapshot = newTestSnapshot() // a one-shot run does not try again
++	_, ok := c.handler.infraDetectionStores(nil, c.handler.loadDiscoveryConfig(), nil)
++	assert.False(t, ok)
++	c.handler.Snapshot.Finish()
++	assert.Error(t, c.handler.Snapshot.Result().Err)
++
++	assert.Equal(t, []string{ErrListCRDsCode}, c.log.codes())
++	assert.Contains(t, c.handler.tier3Delegated, infra.InfraLinkerd)
++	assert.Empty(t, mb.snapshot())
++}
++
++func TestTier3_ReadingCRDsEndsWithTheRun(t *testing.T) {
++	c := newTier3CRDCluster(t, config.DiscoveryModeTiered, infra.NamespacesStoreKey)
++	pipelineCh, reading, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
++	c.handler.kubeClient.DynamicKubeClient = &crdLister{c.client, func(ctx context.Context, _ metav1.ListOptions) (*unstructured.UnstructuredList, error) {
++		close(reading)
++		<-ctx.Done() // the API server does not answer
++		return nil, ctx.Err()
++	}}
++	c.handler.Snapshot = newTestSnapshot("namespaces")
++	stop := sync.OnceFunc(func() { close(pipelineCh) })
++	t.Cleanup(func() {
++		stop()
++		c.handler.ShutdownInformer()
++	})
++	go func() {
++		defer close(done)
++		c.handler.startDiscovery(pipelineCh)
++	}()
++	waitClosed(t, reading, testWaitTimeout, "the CRDs were not read")
++	stop()
++	waitClosed(t, done, testWaitTimeout, "discovery did not end with its run")
++
++	assert.Empty(t, c.log.codes(), "a restart is not an error")
++	c.handler.Snapshot.Finish()
++	result := c.handler.Snapshot.Result()
++	assert.NoError(t, result.Err)
++	assert.False(t, result.Complete)
++	assert.ErrorIs(t, result.Cause, context.Canceled, "but the run has not looked for the infrastructure")
++}
+diff --git a/meshsync/tier3_test.go b/meshsync/tier3_test.go
+index cd07f78..2744f6f 100644
+--- a/meshsync/tier3_test.go
++++ b/meshsync/tier3_test.go
+@@ -41,16 +41,17 @@ import (
+ )
+ 
+ const (
+-	testWaitTimeout    = 2 * time.Second
+-	testIstioGroup     = "networking.istio.io"
+-	testIstioVSPlural  = "virtualservices"
+-	testIstioGWPlural  = "gateways"
+-	testIstioVSVersion = "v1beta1"
+-	testPromGroup      = "monitoring.coreos.com"
+-	testPromPlural     = "prometheuses"
+-	testPromVersion    = "v1"
+-	testIstioVSName    = "virtualservices.v1beta1.networking.istio.io"
+-	testIstioGWName    = "gateways.v1beta1.networking.istio.io"
++	testWaitTimeout     = 2 * time.Second
++	testIstioGroup      = "networking.istio.io"
++	testIstioVSPlural   = "virtualservices"
++	testIstioVSListKind = "VirtualServiceList"
++	testIstioGWPlural   = "gateways"
++	testIstioVSVersion  = "v1beta1"
++	testPromGroup       = "monitoring.coreos.com"
++	testPromPlural      = "prometheuses"
++	testPromVersion     = "v1"
++	testIstioVSName     = "virtualservices.v1beta1.networking.istio.io"
++	testIstioGWName     = "gateways.v1beta1.networking.istio.io"
+ )
+ 
+ func newTestCRDStore(t *testing.T, crds ...struct {
+@@ -411,7 +412,7 @@ func TestTier3_DerivesEntriesWhenOnlyGlobalLocalConfigured(t *testing.T) {
+ 		Tier3ResourceKey: infra.InfraIstio,
+ 	}, map[string]config.PipelineConfigs{
+ 		config.GlobalResourceKey: {{Name: testIstioVSName, PublishTo: config.DefaultPublishingSubject, Events: config.DefaultEvents}},
+-	}))
++	}, nil))
+ }
+ 
+ func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
+@@ -422,7 +423,7 @@ func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
+ 	}
+ 	scheme := runtime.NewScheme()
+ 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+-		vsGVR: "VirtualServiceList",
++		vsGVR: testIstioVSListKind,
+ 	})
+ 	inf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynClient, 0, "", nil)
+ 
+@@ -440,7 +441,7 @@ func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
+ 		Name:             infra.InfraIstio,
+ 		MatchedCRDs:      []string{testIstioVSName},
+ 		Tier3ResourceKey: infra.InfraIstio,
+-	}, prodConfigs)
++	}, prodConfigs, nil)
+ 	require.Contains(t, scoped, config.LocalResourceKey)
+ 
+ 	stopCh := make(chan struct{})
+@@ -1130,7 +1131,7 @@ func newTier3SnapshotTestHandler(t *testing.T, objects ...runtime.Object) (*Hand
+ 	}
+ 	scheme := runtime.NewScheme()
+ 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+-		vsGVR: "VirtualServiceList",
++		vsGVR: testIstioVSListKind,
+ 	}, objects...)
+ 	inf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynClient, 0, "", nil)
+ 

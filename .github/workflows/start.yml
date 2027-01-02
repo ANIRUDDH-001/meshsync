@@ -1,30 +1,42 @@
-name: Tier-3 start, PR 899
+name: PR 886 merged with master, and together with PR 899
 on:
   push:
-    branches: ["exp-899-**"]
+    branches: ["exp-886-**"]
 permissions:
   contents: read
 jobs:
-  cluster:
+  tests:
     strategy:
       fail-fast: false
       matrix:
-        case: [drop, cut, later]
+        patch: [with-886, with-886-899]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
       - uses: actions/checkout@v6
-        with: {repository: meshery/meshsync, ref: 16a49e7bd38d42b1687b2b0d78b21b0ecaa163aa, path: before}
-      - uses: actions/checkout@v6
-        with: {repository: meshery/meshsync, ref: 5e51d07869a5aad87b7ce2911eeea1d4631d8793, path: after}
+        with: {repository: meshery/meshsync, ref: 713c2860cf9e1ce1b74588118ea26d2b8aacc9c1, path: src}
       - uses: actions/setup-go@v6
-        with: {go-version-file: after/go.mod, cache-dependency-path: after/go.sum}
-      - run: for b in before after; do (cd $b && git log --oneline -1 && go build -o ../meshsync-$b .); done
+        with: {go-version-file: src/go.mod, cache-dependency-path: src/go.sum}
+      - run: cd src && git apply ../${{ matrix.patch }}.patch && test -z "$(gofmt -l meshsync internal)" && go vet ./... && go test -race --short -count=1 ./...
+      - uses: golangci/golangci-lint-action@v9
+        with: {version: latest, working-directory: src, args: --timeout=5m}
+  cluster:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with: {repository: meshery/meshsync, ref: 713c2860cf9e1ce1b74588118ea26d2b8aacc9c1, path: master}
+      - uses: actions/setup-go@v6
+        with: {go-version-file: master/go.mod, cache-dependency-path: master/go.sum}
+      - run: |
+          for b in with-886 with-886-899; do cp -r master $b && git -C $b apply ../$b.patch; done
+          for b in master with-886 with-886-899; do (cd $b && go build -o ../meshsync-$b .); done
       - run: |
           kind create cluster
           kubectl apply -f crds/meshsync-crd.yaml && kubectl create ns meshery
           kubectl wait --for=condition=Established crd/meshsyncs.meshery.io
-      - run: BUILDS="before after" CASE=${{ matrix.case }} bash proof.sh
+      - run: for c in drop later; do BUILDS="master with-886 with-886-899" CASE=$c bash proof.sh; done
       - if: always()
         run: for f in out/*/log; do echo "== $f"; grep -iE "error|panic|ReSync signal|Pipeline started|probe-sm" $f | cut -c1-220 | tail -12; done || true

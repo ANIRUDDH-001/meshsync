@@ -35,7 +35,7 @@ run() { # label whitelist install-at remove-at length   ("-" = not; install-at "
 }
 case $CASE in
   start)   for i in 1 2 3; do run start-$i "[$SHORT]" pre - 25s; done;;
-  later)   run later "[$SHORT]" 15 40 60s;;
+  later)   run later "[$ISO]" 15 40 60s; run no-crd-list "" 15 40 60s;;
   race-a)  for d in 0.0 0.3 0.6 0.9; do run race-$d "[$SHORT]" $d - 30s; done;;
   race-b)  for d in 1.2 1.5 2.0 3.0; do run race-$d "[$SHORT]" $d - 30s; done;;
   slow)    run slow "[$SLOW]" 10 - 200s;;

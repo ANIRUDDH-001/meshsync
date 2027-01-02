@@ -1,7 +1,7 @@
-name: Tier-3 CRDs at start and later
+name: Tier-3 start, PR 899
 on:
   push:
-    branches: ["exp-836-**"]
+    branches: ["exp-899-**"]
 permissions:
   contents: read
 jobs:
@@ -9,42 +9,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [drop, cut]
+        case: [drop, cut, later]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
       - uses: actions/checkout@v6
-        with: {repository: meshery/meshsync, ref: 504f7a829581175de07c26a7d2512586c1dc48ac, path: base}
+        with: {repository: meshery/meshsync, ref: 16a49e7bd38d42b1687b2b0d78b21b0ecaa163aa, path: before}
       - uses: actions/checkout@v6
-        with: {repository: meshery/meshsync, ref: refs/pull/836/head, path: after, fetch-depth: 0}
+        with: {repository: meshery/meshsync, ref: 5e51d07869a5aad87b7ce2911eeea1d4631d8793, path: after}
       - uses: actions/setup-go@v6
         with: {go-version-file: after/go.mod, cache-dependency-path: after/go.sum}
-      - run: |
-          test "$(git -C after rev-parse HEAD)" = c4e17defe3a4b9c07a8dae43922930ed0459a483
-          git -C after worktree add -q ../before "$(git -C after rev-parse 'HEAD~1')"
-          for b in drop with-886 with-886-drop; do cp -r after $b && git -C $b apply ../$b.patch; done
-          for b in before after drop with-886 with-886-drop; do (cd $b && git log --oneline -1 && go build -o ../meshsync-$b .); done
+      - run: for b in before after; do (cd $b && git log --oneline -1 && go build -o ../meshsync-$b .); done
       - run: |
           kind create cluster
           kubectl apply -f crds/meshsync-crd.yaml && kubectl create ns meshery
           kubectl wait --for=condition=Established crd/meshsyncs.meshery.io
-      - run: BUILDS="before after drop with-886 with-886-drop" CASE=${{ matrix.case }} bash proof.sh
+      - run: BUILDS="before after" CASE=${{ matrix.case }} bash proof.sh
       - if: always()
         run: for f in out/*/log; do echo "== $f"; grep -iE "error|panic|ReSync signal|Pipeline started|probe-sm" $f | cut -c1-220 | tail -12; done || true
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with: {name: "${{ matrix.case }}", path: out}
-  tests:
-    strategy:
-      matrix:
-        patch: [drop, with-886-drop]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/checkout@v6
-        with: {repository: meshery/meshsync, ref: refs/pull/836/head, path: after}
-      - uses: actions/setup-go@v6
-        with: {go-version-file: after/go.mod, cache-dependency-path: after/go.sum}
-      - run: cd after && git apply ../${{ matrix.patch }}.patch && gofmt -l meshsync && go vet ./meshsync && go test -race --short ./meshsync

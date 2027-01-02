@@ -106,7 +106,7 @@ index 8ade7f6..a0f603e 100644
  	result := snapshotRun{
  		configs: []string{widgetsName, othersName},
 diff --git a/meshsync/discovery.go b/meshsync/discovery.go
-index db2135b..23ba9b2 100644
+index db2135b..0c3d125 100644
 --- a/meshsync/discovery.go
 +++ b/meshsync/discovery.go
 @@ -153,6 +153,10 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
@@ -120,19 +120,33 @@ index db2135b..23ba9b2 100644
  	if result.Data == nil {
  		// No informer was registered: the watch-list (or the output resource
  		// filter) selects nothing. Replace the previous snapshot so stores of
-@@ -175,7 +179,11 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
+@@ -175,14 +179,24 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
  	h.setLastDiscoveryError("")
  	h.sendInventories(pipelineCh, data)
  	if discoveryCfg := h.loadDiscoveryConfig(); discoveryCfg != nil {
 -		h.runInfraDetectionAndTier3(discoveryCfg, data)
-+		detectionStores, ok := h.infraDetectionStores(pipelineCh, discoveryCfg, data)
-+		if !ok {
-+			return
-+		}
-+		h.runInfraDetectionAndTier3WithStop(pipelineCh, discoveryCfg, detectionStores)
- 		h.waitForSnapshotTier3()
+-		h.waitForSnapshotTier3()
++		h.detectInfra(pipelineCh, discoveryCfg, data)
  		return
  	}
+ 	h.reconcileDelegatedInfra(nil)
+ 	h.ShutdownTier3Pipelines()
+ }
+ 
++// detectInfra runs infrastructure detection on the stores of a finished pass,
++// and starts the Tier-3 pipelines that follow from it.
++func (h *Handler) detectInfra(pipelineCh chan struct{}, discoveryCfg *config.DiscoveryConfig, data map[string]cache.Store) {
++	detectionStores, ok := h.infraDetectionStores(pipelineCh, discoveryCfg, data)
++	if !ok {
++		return
++	}
++	h.runInfraDetectionAndTier3WithStop(pipelineCh, discoveryCfg, detectionStores)
++	h.waitForSnapshotTier3()
++}
++
+ // failDiscovery logs an error that ended a discovery run and reports it to the
+ // one-shot run, if there is one.
+ func (h *Handler) failDiscovery(err error) {
 diff --git a/meshsync/error.go b/meshsync/error.go
 index 726c34a..f0ed152 100644
 --- a/meshsync/error.go

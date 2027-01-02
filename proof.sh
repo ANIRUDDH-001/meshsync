@@ -46,6 +46,8 @@ case $CASE in
              for n in 1 2 3; do run iso-start-$n "[$ISO]" pre - 15s; done
              for d in 0.0 0.1 0.3 1.0; do run iso-race-$d "[$ISO]" $d - 15s; done;;
   cut)       for d in 2.0 4.9; do run cut-short-$d "[$SLOW_NO_ISO]" $d - 145s; done;;
+  long)      NOCRD="[$(res namespaces.v1.),$(res pods.v1.)]"
+             run nocrd-start "$NOCRD" pre - 25s; run nocrd-later "$NOCRD" 15 - 40s; run default-long "" pre - 200s;;
   iso-slow)  run iso-slow-pre "[$SLOW]" pre - 170s; run iso-slow-10 "[$SLOW]" 10 - 200s;;
 esac
 exit $bad

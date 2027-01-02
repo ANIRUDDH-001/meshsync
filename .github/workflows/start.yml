@@ -37,6 +37,6 @@ jobs:
           kind create cluster
           kubectl apply -f crds/meshsync-crd.yaml && kubectl create ns meshery
           kubectl wait --for=condition=Established crd/meshsyncs.meshery.io
-      - run: for c in drop later; do BUILDS="master with-886 with-886-899" CASE=$c bash proof.sh; done
+      - run: for c in long; do BUILDS="master with-886 with-886-899" CASE=$c bash proof.sh; done
       - if: always()
         run: for f in out/*/log; do echo "== $f"; grep -iE "error|panic|ReSync signal|Pipeline started|probe-sm" $f | cut -c1-220 | tail -12; done || true
